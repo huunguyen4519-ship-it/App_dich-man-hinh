@@ -39,7 +39,7 @@ data class Settings(
     val anthropicModel: String = DEFAULT_ANTHROPIC_MODEL,
     /** BCP-47 源语言代码（如 "auto"/"ja"/"zh-CN"）。从全部 [Languages.ALL] 中选取。 */
     val sourceLang: String = Languages.AUTO.code,
-    val targetLang: String = "zh-CN",
+    val targetLang: String = "vi",
     val promptTemplate: String = DEFAULT_PROMPT,
     val openAiRequestOptions: OpenAiRequestOptions = OpenAiRequestOptions(),
     val ocrEngine: OcrEngineKind = OcrEngineKind.ML_KIT_AUTO,
@@ -625,7 +625,7 @@ data class TranslationPreset(
     val anthropicBaseUrl: String = DEFAULT_ANTHROPIC_BASE_URL,
     val anthropicModel: String = DEFAULT_ANTHROPIC_MODEL,
     val sourceLang: String = Languages.AUTO.code,
-    val targetLang: String = "zh-CN",
+    val targetLang: String = "vi",
     val promptTemplate: String = Settings.DEFAULT_PROMPT,
     val openAiRequestOptions: OpenAiRequestOptions = OpenAiRequestOptions(),
     val dictionaryPrompt: String = Settings.DEFAULT_DICTIONARY_PROMPT,
