@@ -10,7 +10,6 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -24,136 +23,260 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.TranslatorOptions
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import kotlinx.coroutines.*
-import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import kotlin.math.abs
+import kotlin.math.max
 
 class CaptureService : Service() {
 
-    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    companion object {
+        const val ACTION_STOP = "com.example.livetranslate.STOP"
+        private const val NOTIF_ID = 1
+        private const val CHANNEL_ID = "translate"
+        private const val POLL_MS = 1500L
+        private const val CHANGE_THRESHOLD = 3
 
-    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    private val translator = Translation.getClient(
-        TranslatorOptions.Builder()
-            .setSourceLanguage(TranslateLanguage.ENGLISH)      // ngôn ngữ nguồn
-            .setTargetLanguage(TranslateLanguage.VIETNAMESE)   // ngôn ngữ đích
-            .build()
-    )
-    private val cache = HashMap<String, String>()
+        @Volatile
+        var isRunning = false
+            private set
+    }
+
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private lateinit var wm: WindowManager
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var reader: ImageReader? = null
-    private var overlay: FrameLayout? = null
+    private var rootView: FrameLayout? = null
+    private var layer: FrameLayout? = null
+    private var statusView: TextView? = null
     private var width = 0
     private var height = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null || intent.action == "STOP") {
+        if (intent == null || intent.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
 
-        // Android 14+: phải gọi startForeground trước khi tạo MediaProjection
-        startForeground(1, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        // Android 14+: phải gọi startForeground trước khi dùng MediaProjection
+        startForeground(
+            NOTIF_ID,
+            buildNotification(),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        )
+        if (isRunning) return START_NOT_STICKY
 
         val resultCode = intent.getIntExtra("resultCode", 0)
-        val data = intent.getParcelableExtra<Intent>("data") ?: return START_NOT_STICKY
+        val data = intent.getParcelableExtra<Intent>("data")
+        if (data == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         wm = getSystemService(WindowManager::class.java)
         val metrics = DisplayMetrics().also { wm.defaultDisplay.getRealMetrics(it) }
         width = metrics.widthPixels
         height = metrics.heightPixels
 
-        projection = getSystemService(MediaProjectionManager::class.java)
+        val proj = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(resultCode, data)
-            ?.also {
-                it.registerCallback(object : MediaProjection.Callback() {
-                    override fun onStop() { stopSelf() }
-                }, null)
+        if (proj == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        projection = proj
+        proj.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopSelf()
             }
+        }, null)
 
         reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        virtualDisplay = projection?.createVirtualDisplay(
+        virtualDisplay = proj.createVirtualDisplay(
             "livetranslate", width, height, metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader!!.surface, null, null
         )
 
+        isRunning = true
         addOverlay()
-
-        scope.launch {
-            translator.downloadModelIfNeeded().await() // lần đầu cần internet để tải model
-            while (isActive) {
-                // Ẩn overlay để không chụp lại chính bản dịch của mình
-                withContext(Dispatchers.Main) { overlay?.visibility = View.INVISIBLE }
-                delay(250)
-                val frame = grabFrame()
-                withContext(Dispatchers.Main) { overlay?.visibility = View.VISIBLE }
-                frame?.let { processFrame(it) }
-                delay(900)
-            }
-        }
+        scope.launch { translationLoop() }
         return START_NOT_STICKY
     }
 
-    private fun grabFrame(): Bitmap? {
-        val image = reader?.acquireLatestImage() ?: return null
+    private suspend fun CoroutineScope.translationLoop() {
+        val prefs = getSharedPreferences(Prefs.NAME, MODE_PRIVATE)
+        val apiKey = prefs.getString(Prefs.KEY_API, "").orEmpty()
+        val model = prefs.getString(Prefs.KEY_MODEL, Prefs.DEFAULT_MODEL)
+            .orEmpty().ifBlank { Prefs.DEFAULT_MODEL }
+
+        if (apiKey.isBlank()) {
+            setStatus("Chưa có Gemini API key")
+            return
+        }
+
+        var lastSig: IntArray? = null
+        while (isActive) {
+            val frame = captureFrame()
+            if (frame != null) {
+                val sig = signature(frame)
+                val prev = lastSig
+                // Chỉ gọi Gemini khi màn hình thực sự thay đổi
+                if (prev == null || difference(sig, prev) > CHANGE_THRESHOLD) {
+                    lastSig = sig
+                    setStatus("Đang dịch…")
+                    try {
+                        val jpeg = toJpeg(frame)
+                        val blocks = GeminiClient.translateFrame(apiKey, model, jpeg)
+                        draw(blocks)
+                        setStatus(if (blocks.isEmpty()) "Không thấy chữ" else null)
+                    } catch (e: Exception) {
+                        lastSig = null // thử lại ở vòng sau
+                        setStatus("Lỗi: ${e.message?.take(100)}")
+                    }
+                }
+                frame.recycle()
+            }
+            delay(POLL_MS)
+        }
+    }
+
+    /** Ẩn overlay trong lúc chụp để không chụp lại chính bản dịch. */
+    private suspend fun captureFrame(): Bitmap? {
+        withContext(Dispatchers.Main) { rootView?.visibility = View.INVISIBLE }
+        delay(150)
+        val image = reader?.acquireLatestImage()
+        withContext(Dispatchers.Main) { rootView?.visibility = View.VISIBLE }
+        image ?: return null
+
         return image.use { img ->
             val plane = img.planes[0]
-            val padding = plane.rowStride - plane.pixelStride * width
+            val rowPadding = plane.rowStride - plane.pixelStride * width
             val raw = Bitmap.createBitmap(
-                width + padding / plane.pixelStride, height, Bitmap.Config.ARGB_8888
+                width + rowPadding / plane.pixelStride, height, Bitmap.Config.ARGB_8888
             )
             raw.copyPixelsFromBuffer(plane.buffer)
-            Bitmap.createBitmap(raw, 0, 0, width, height)
+            Bitmap.createBitmap(raw, 0, 0, width, height).also { raw.recycle() }
         }
     }
 
-    private suspend fun processFrame(bmp: Bitmap) {
-        val result = recognizer.process(InputImage.fromBitmap(bmp, 0)).await()
-        val items = result.textBlocks.mapNotNull { block ->
-            val box = block.boundingBox ?: return@mapNotNull null
-            box to translate(block.text)
-        }
-        withContext(Dispatchers.Main) { draw(items) }
+    private fun toJpeg(src: Bitmap): ByteArray {
+        val scale = 1024f / max(src.width, src.height)
+        val small = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                src, (src.width * scale).toInt(), (src.height * scale).toInt(), true
+            )
+        } else src
+        val out = ByteArrayOutputStream()
+        small.compress(Bitmap.CompressFormat.JPEG, 80, out)
+        if (small !== src) small.recycle()
+        return out.toByteArray()
     }
 
-    private suspend fun translate(text: String): String =
-        cache.getOrPut(text) { translator.translate(text).await() }
+    /** Vân tay nhỏ (16x16 độ sáng) để phát hiện màn hình có đổi hay không. */
+    private fun signature(bmp: Bitmap): IntArray {
+        val tiny = Bitmap.createScaledBitmap(bmp, 16, 16, true)
+        val px = IntArray(256)
+        tiny.getPixels(px, 0, 16, 0, 0, 16, 16)
+        tiny.recycle()
+        return IntArray(256) { i ->
+            val c = px[i]
+            ((c shr 16 and 0xFF) + (c shr 8 and 0xFF) + (c and 0xFF)) / 3
+        }
+    }
 
-    private fun draw(items: List<Pair<Rect, String>>) {
-        val layer = overlay ?: return
-        layer.removeAllViews()
-        for ((box, translated) in items) {
-            val tv = TextView(this).apply {
-                this.text = translated
-                setTextColor(Color.BLACK)
-                setBackgroundColor(Color.argb(235, 255, 255, 255))
+    private fun difference(a: IntArray, b: IntArray): Int {
+        var sum = 0
+        for (i in a.indices) sum += abs(a[i] - b[i])
+        return sum / a.size
+    }
+
+    private suspend fun draw(blocks: List<GeminiClient.Block>) = withContext(Dispatchers.Main) {
+        val container = layer ?: return@withContext
+        container.removeAllViews()
+
+        for (b in blocks) {
+            if (b.box.size < 4) continue
+            val (ymin, xmin, ymax, xmax) = b.box
+            val left = xmin * width / 1000
+            val top = ymin * height / 1000
+            val w = (xmax - xmin) * width / 1000
+            val h = (ymax - ymin) * height / 1000
+            if (w < 12 || h < 8) continue
+
+            val tv = TextView(this@CaptureService).apply {
+                text = b.translation.ifBlank { b.text }
+                setTextColor(Color.parseColor("#111827"))
                 gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, box.height() * 0.6f)
-                setPadding(6, 0, 6, 0)
+                includeFontPadding = false
+                setPadding(dp(3), 0, dp(3), 0)
+                background = roundRect(Color.argb(232, 255, 255, 255), 6)
+                setAutoSizeTextTypeUniformWithConfiguration(
+                    6, max(h, 9), 1, TypedValue.COMPLEX_UNIT_PX
+                )
             }
-            layer.addView(
+            container.addView(
                 tv,
-                FrameLayout.LayoutParams(box.width(), box.height()).apply {
-                    leftMargin = box.left
-                    topMargin = box.top
+                FrameLayout.LayoutParams(w, h).apply {
+                    leftMargin = left
+                    topMargin = top
                 }
             )
         }
     }
 
+    private suspend fun setStatus(message: String?) = withContext(Dispatchers.Main) {
+        val tv = statusView ?: return@withContext
+        if (message.isNullOrBlank()) {
+            tv.visibility = View.GONE
+        } else {
+            tv.text = message
+            tv.visibility = View.VISIBLE
+        }
+    }
+
     private fun addOverlay() {
-        overlay = FrameLayout(this)
+        val content = FrameLayout(this)
+        val status = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = roundRect(Color.parseColor("#CC111827"), 20)
+            visibility = View.GONE
+        }
+        val root = FrameLayout(this).apply {
+            addView(
+                content,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            addView(
+                status,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                ).apply { topMargin = dp(48) }
+            )
+        }
+
+        layer = content
+        statusView = status
+        rootView = root
+
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -163,33 +286,36 @@ class CaptureService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
-        wm.addView(overlay, params)
+        wm.addView(root, params)
     }
 
     private fun buildNotification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel("translate", "Dịch trực tiếp", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, "Dịch trực tiếp", NotificationManager.IMPORTANCE_LOW)
         )
         val stopIntent = PendingIntent.getService(
             this, 0,
-            Intent(this, CaptureService::class.java).setAction("STOP"),
+            Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE
         )
-        return Notification.Builder(this, "translate")
-            .setContentTitle("Đang dịch màn hình")
+        return Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("LiveTranslate đang dịch màn hình")
+            .setContentText("Bấm Dừng để tắt")
             .setSmallIcon(android.R.drawable.ic_menu_view)
-            .addAction(0, "Dừng", stopIntent)
+            .addAction(Notification.Action.Builder(null, "Dừng", stopIntent).build())
+            .setOngoing(true)
             .build()
     }
 
     override fun onDestroy() {
+        isRunning = false
         scope.cancel()
         virtualDisplay?.release()
+        reader?.close()
         projection?.stop()
-        overlay?.let { wm.removeView(it) }
-        recognizer.close()
-        translator.close()
+        rootView?.let { v -> runCatching { wm.removeView(v) } }
+        rootView = null
         super.onDestroy()
     }
 }
