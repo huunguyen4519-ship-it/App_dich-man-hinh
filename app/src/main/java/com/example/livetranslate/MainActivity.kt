@@ -94,8 +94,8 @@ class MainActivity : ComponentActivity() {
         settings.add(apiKeyInput, 8)
 
         settings.add(tv("Model", 13f, "#374151", bold = true), 14)
-        modelInput = input("gemini-2.5-flash", secret = false).also {
-            it.setText(prefs.getString(Prefs.KEY_MODEL, Prefs.DEFAULT_MODEL))
+        modelInput = input(Prefs.DEFAULT_MODEL, secret = false).also {
+            it.setText(Prefs.resolveModel(prefs.getString(Prefs.KEY_MODEL, null)))
         }
         settings.add(modelInput, 8)
 

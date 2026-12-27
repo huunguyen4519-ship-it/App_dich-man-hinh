@@ -10,7 +10,17 @@ object Prefs {
     const val NAME = "settings"
     const val KEY_API = "api_key"
     const val KEY_MODEL = "model"
-    const val DEFAULT_MODEL = "gemini-2.5-flash"
+    const val DEFAULT_MODEL = "gemini-3.8-flash"
+
+    private val LEGACY_MODELS = setOf(
+        "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite"
+    )
+
+    /** Trả về model hợp lệ: model trống hoặc model cũ đã ngừng hỗ trợ thì dùng mặc định. */
+    fun resolveModel(saved: String?): String {
+        val m = saved?.trim().orEmpty()
+        return if (m.isEmpty() || m in LEGACY_MODELS) DEFAULT_MODEL else m
+    }
 }
 
 /**

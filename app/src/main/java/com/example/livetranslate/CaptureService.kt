@@ -118,8 +118,7 @@ class CaptureService : Service() {
     private suspend fun CoroutineScope.translationLoop() {
         val prefs = getSharedPreferences(Prefs.NAME, MODE_PRIVATE)
         val apiKey = prefs.getString(Prefs.KEY_API, "").orEmpty()
-        val model = prefs.getString(Prefs.KEY_MODEL, Prefs.DEFAULT_MODEL)
-            .orEmpty().ifBlank { Prefs.DEFAULT_MODEL }
+        val model = Prefs.resolveModel(prefs.getString(Prefs.KEY_MODEL, null))
 
         if (apiKey.isBlank()) {
             setStatus("Chưa có Gemini API key")

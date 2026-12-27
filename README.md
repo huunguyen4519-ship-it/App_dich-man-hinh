@@ -15,7 +15,7 @@ App Android dịch trực tiếp chữ trên màn hình (mặc định Anh → V
 3. Dán API key, bấm **Lưu cài đặt**, rồi bấm **Bắt đầu dịch**.
 4. Cho phép **hiển thị trên ứng dụng khác** và **ghi màn hình** khi được hỏi.
 
-Model mặc định là `gemini-2.5-flash`. Có thể đổi trong ô Model.
+Model mặc định là `gemini-3.8-flash`. Có thể đổi trong ô Model. Nếu gặp lỗi HTTP 404, model đó không còn được hỗ trợ hoặc chưa có quyền dùng, hãy thử model khác (ví dụ `gemini-3.6-flash`).
 
 ## Lưu ý
 
