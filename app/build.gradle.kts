@@ -129,6 +129,11 @@ android {
     namespace = "com.gameocr.app"
     compileSdk = 35
 
+    lint {
+        // values-vi chỉ dịch các màn hình chính; chuỗi còn lại dùng bản tiếng Anh.
+        disable += "MissingTranslation"
+    }
+
     defaultConfig {
         applicationId = "com.gameocr.app"
         minSdk = 26
